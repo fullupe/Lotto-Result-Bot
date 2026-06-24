@@ -1,0 +1,172 @@
+const axios = require('axios');
+
+exports.handler = async function(context, event, callback) {
+  const twiml = new Twilio.twiml.MessagingResponse();
+  const msg = (event.Body || '').trim();
+  const upper = msg.toUpperCase();
+
+// LIMITER
+const { Sync } = require('twilio/lib');
+const LIMIT_PER_MIN = 5;   // adjust
+const LIMIT_PER_DAY = 100;
+
+const from = event.From; // WhatsApp user: whatsapp:+234...
+const sync = context.getTwilioClient().sync.services(context.SYNC_SID);
+const key = from.replace(/\D/g,'');
+
+try {
+  let doc;
+  try { doc = await sync.documents(key).fetch(); } 
+  catch(e) { doc = await sync.documents.create({uniqueName:key, data:{min:0, day:0, lastMin:0, lastDay:0}}); }
+
+  const now = Date.now();
+  const minBucket = Math.floor(now/60000);
+  const dayBucket = Math.floor(now/86400000);
+
+  let {min, day, lastMin, lastDay} = doc.data;
+  if (lastMin !== minBucket) { min = 0; lastMin = minBucket; }
+  if (lastDay !== dayBucket) { day = 0; lastDay = dayBucket; }
+
+  min++; day++;
+  await sync.documents(key).update({data:{min, day, lastMin, lastDay}});
+
+  if (min > LIMIT_PER_MIN) {
+    twiml.message('⏳ Slow down — max 5 requests per minute. Try again shortly.');
+    return callback(null, twiml);
+  }
+  if (day > LIMIT_PER_DAY) {
+    twiml.message('🚫 Daily limit reached (100). Come back tomorrow.');
+    return callback(null, twiml);
+  }
+} catch(err) {
+  // if Sync fails, just continue — don't block legit users
+}
+
+// END OF LIMITER ..........
+
+
+
+  const API_URL = 'https://backend.rslotto.com/api/pages/results/';
+  const year = new Date().getFullYear().toString(); // 2026
+
+  const toDate = d => { const [dd,mm,yyyy] = d.split('-'); return new Date(+yyyy, +mm-1, +dd); };
+  const today = new Date();
+
+  // convert 2026/06/23 → 23-06-2026
+  const formatDate = (d) => {
+    const [y,m,day] = d.split(/[\/\-]/);
+    return `${day.padStart(2,'0')}-${m.padStart(2,'0')}-${y}`;
+  };
+
+  const formatResult = (numStr) => {
+    const p = (numStr||'').split('-');
+    if (p.length < 12) return numStr;
+    return `F5: ${p.slice(0,5).join('-')}\nExt6: ${p[5]}\nExt7: ${p[6]}\nL5: ${p.slice(7,12).join('-')}`;
+  };
+
+  try {
+    const apiRes = await axios.get(API_URL);
+    const raw = Array.isArray(apiRes.data)? apiRes.data : apiRes.data.latest_draws || [];
+
+    const allRows = raw.map(d => {
+      const first = (d.first || '').split(',').map(s=>s.trim());
+      const last = (d.last || '').split(',').map(s=>s.trim());
+      const numbers = [...first, d.extra6, d.extra7,...last].join('-');
+      return {
+        game: d.game?.trim(),
+        date: formatDate(d.date),
+        numbers
+      };
+    }).filter(r => r.game && r.date);
+
+    const games = [...new Set(allRows.map(r => r.game))].sort();
+
+    // MENU
+    if (['HI','HELLO','MENU','HELP'].includes(upper)) {
+      twiml.message('Welcome!\nLIST = games\n1 = latest\n1 23-06-2026 = date\nF1 = forecast');
+      return callback(null, twiml);
+    }
+
+    // LIST
+    if (upper.startsWith('LIST')) {
+      twiml.message(games.map((g,i)=>`${i+1}. ${g}`).join('\n'));
+      return callback(null, twiml);
+    }
+
+    // FORECAST v2 - PRESENTABLE
+    if (upper.startsWith('F') || upper.startsWith('FORECAST')) {
+      let q = upper.replace('FORECAST','').replace(/^F/,'').trim();
+      const num = parseInt(q);
+      const gameName =!isNaN(num)? games[num-1] : games.find(g => g.toUpperCase().includes(q));
+      if (!gameName) { twiml.message('Game not found'); return callback(null, twiml); }
+
+      const rows = allRows.filter(r => r.game === gameName && r.date.endsWith(year));
+      const weighted = {}, lastSeen = {};
+      rows.forEach(r => {
+        const d = toDate(r.date);
+        const weight = (today - d) / 86400000 <= 30? 2 : 1;
+        r.numbers.split('-').forEach(n => {
+          weighted[n] = (weighted[n]||0) + weight;
+          if (!lastSeen[n] || d > lastSeen[n]) lastSeen[n] = d;
+        });
+      });
+
+      const hot = Object.entries(weighted).sort((a,b)=>b[1]-a[1]).slice(0,3).map(([n,w])=>`${n}(${w})`);
+      const cold = Object.entries(weighted).sort((a,b)=>a[1]-b[1]).slice(0,3).map(([n,w])=>`${n}(${w})`);
+      const due = Object.entries(lastSeen).map(([n,d])=>[n,Math.floor((today-d)/86400000)]).sort((a,b)=>b[1]-a[1]).slice(0,3).map(([n,d])=>`${n}(${d}d)`);
+
+      const appeared = new Set(Object.keys(weighted).map(n=>parseInt(n)));
+      const never = []; for(let i=1;i<=99;i++) if(!appeared.has(i)) never.push(i);
+      const neverList = never.slice(0,15).join(', ') + (never.length>15?'...':'');
+
+      const pick = [...hot.map(h=>h.split('(')[0]),...due.map(d=>d.split('(')[0])].slice(0,6).join(' - ');
+
+      // NEW PRETTY MESSAGE
+      const forecastMsg = `*${gameName} — ${year} Forecast*\n` +
+      `📊 ${rows.length} draws analysed\n\n` +
+      `🔥 *Hot*\n• ${hot[0]||''} • ${hot[1]||''} • ${hot[2]||''}\n\n` +
+      `❄️ *Cold*\n• ${cold[0]||''} • ${cold[1]||''} • ${cold[2]||''}\n\n` +
+      `⏳ *Due*\n• ${due[0]||''} • ${due[1]||''} • ${due[2]||''}\n\n` +
+      `🚫 *Never (1-99)* — ${never.length} nums\n${neverList}\n\n` +
+      `🎯 *Play*\n${pick}`;
+
+      twiml.message(forecastMsg);
+      return callback(null, twiml);
+    }
+
+    // RESULT
+    let query = upper, date = null;
+    if (query.includes('TODAY')) {
+      date = today.toLocaleDateString('en-GB').replace(/\//g,'-');
+      query = query.replace('TODAY','');
+    } else if (query.includes('YESTERDAY')) {
+      const y = new Date(Date.now()-86400000);
+      date = y.toLocaleDateString('en-GB').replace(/\//g,'-');
+      query = query.replace('YESTERDAY','');
+    } else {
+      const m = query.match(/(\d{2}-\d{4})/);
+      if (m) { date = m[1]; query = query.replace(date,''); }
+    }
+    query = query.trim();
+
+    const n = parseInt(query);
+    const gameName =!isNaN(n) && n>=1 && n<=games.length? games[n-1] : games.find(g => g.toUpperCase().includes(query));
+
+    if (!gameName) { twiml.message('Send LIST'); return callback(null, twiml); }
+
+    let results = allRows.filter(r => r.game.toUpperCase() === gameName.toUpperCase());
+    if (date) results = results.filter(r => r.date === date);
+
+    if (!results.length) {
+      twiml.message(`No ${gameName}${date?' on '+date:''}`);
+    } else {
+      const r = date? results[0] : results[results.length-1];
+      twiml.message(`${r.game}\n📅 ${r.date}\n${formatResult(r.numbers)}`);
+    }
+    return callback(null, twiml);
+
+  } catch(e) {
+    twiml.message('API error');
+    return callback(null, twiml);
+  }
+};
